@@ -48,6 +48,7 @@ class SourceImage:
     note: str = ""  # e.g. why a DigitalMicrograph picture has no real-space scale
     reciprocal: bool = False  # calibrated in 1/length (diffraction pattern, FFT): no scale bar
     uid: str = ""  # the same picture loaded again (alone or with other files) gets the same uid
+    conversion: str = ""  # how the file's values became 8-bit grey levels: "" (8-bit file) | "minmax16" | "dm"
 
 
 @dataclass
@@ -214,7 +215,7 @@ def load_sources(path_or_bytes, name: str | None = None) -> list[SourceImage]:
             notes.append(msg("{0} 枚の重ね（スタック）のうち1枚目を使います", im.frames))
         note = join("。", notes) if notes else ""
         return [SourceImage(name=name, rgba=rgba, origin=name, order=0, meta_um_per_px=im.um_per_px, note=note,
-                            reciprocal=reciprocal, uid=uid)]
+                            reciprocal=reciprocal, uid=uid, conversion="dm")]
 
     im = Image.open(io.BytesIO(data))
     meta = None
@@ -222,7 +223,13 @@ def load_sources(path_or_bytes, name: str | None = None) -> list[SourceImage]:
         meta = sem.pixel_size_from_tags(dict(getattr(im, "tag_v2", {}) or {}))
     except Exception:
         meta = None
-    return [SourceImage(name=name, rgba=_to_rgba(im), origin=name, order=0, meta_um_per_px=meta, uid=uid)]
+    return [SourceImage(name=name, rgba=_to_rgba(im), origin=name, order=0, meta_um_per_px=meta, uid=uid,
+                        conversion=_conversion(im))]
+
+
+def _conversion(im: Image.Image) -> str:
+    """What _to_rgba does to the values of this picture ("minmax16": 16-bit / float values stretched min..max)."""
+    return "minmax16" if im.mode in ("I;16", "I;16B", "I", "F") else ""
 
 
 def _to_rgba(im: Image.Image) -> np.ndarray:
@@ -270,7 +277,8 @@ def _sources_from_docx(data: bytes, name: str) -> list[SourceImage]:
             rgba = _to_rgba(im)
         except Exception:
             continue
-        out.append(SourceImage(name=Path(part).name, rgba=rgba, origin=name, order=len(out), uid=f"{doc_id}/{part}"))
+        out.append(SourceImage(name=Path(part).name, rgba=rgba, origin=name, order=len(out), uid=f"{doc_id}/{part}",
+                               conversion=_conversion(im)))
     return out
 
 
@@ -608,7 +616,7 @@ def sheet_panels(src: SourceImage, reader: textread.Reader) -> list[Panel] | Non
         else:
             kind = "electron" if grey else "map"
         tsrc = SourceImage(name=f"{stem}_{k + 1:02d}{ext}", rgba=src.rgba, origin=src.origin, order=src.order,
-                           uid=f"{src.uid}/tile{k + 1:02d}")
+                           uid=f"{src.uid}/tile{k + 1:02d}", conversion=src.conversion)
         sb = ScaleBar(length_px=bar_px, y=t.bar_y, x_left=float(t.bar_x[0]), x_right=float(t.bar_x[1]),
                       label_mask=ref.scale_ink, text=res.text, score=res.score, margin=res.margin)
         sb.value, sb.unit = textread.parse_length(res.text)

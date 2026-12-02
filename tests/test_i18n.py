@@ -19,7 +19,7 @@ JA = re.compile(r"[ぁ-んァ-ヶ一-龥]")
 # choices shown through format_func=ui (their Japanese text is the stored value) and the table's 読み取り
 CHOICES = {"KIND_JA", "ASPECT_PRESETS", "TRIM_SHAPES", "BAR_CHOICES", "SIZE_MODES", "ARRANGES", "ROW_ALIGNS", "ALIGNS",
            "VALIGNS", "BACKGROUNDS", "LABEL_COLORS", "CORNERS", "BAR_TARGETS", "BAR_CORNERS", "BAR_COLORS", "RES_MODES",
-           "ROT_FILLS", "ROT_RESAMPLES", "INTERPS", "FORMATS", "names", "APP_TAGLINE"}
+           "ROT_FILLS", "ROT_RESAMPLES", "INTERPS", "FORMATS", "names", "APP_TAGLINE", "QC_ITEMS"}
 STATUS_FUNCS = {"scale_status", "default_rows"}
 SOURCES = [ROOT / "app.py", ROOT / "appinfo.py"] + sorted((ROOT / "edsfig").glob("*.py"))
 

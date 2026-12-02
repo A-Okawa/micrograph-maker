@@ -34,6 +34,7 @@ from edsfig import order as ordering
 from appinfo import APP_NAME, APP_TAGLINE
 from edsfig import figure as F
 from edsfig import project as P
+from edsfig import qc
 from edsfig import sheet as SH
 from edsfig import tree as T
 
@@ -744,6 +745,31 @@ def picture_name(rep: aztec.Report, p: aztec.Panel) -> str:
     if rep.kind == "mixed":
         return ui("{0}（{1}）", ui(KIND_JA[p.kind]), Path(p.set_id).stem[:16])
     return ui(KIND_JA[p.kind])
+
+
+def auto_readings(rep: aztec.Report) -> dict[int, tuple[str, float, float]]:
+    """The scale labels as read automatically, before any typed value replaces them (for the reliability check)."""
+    return {i: (p.scalebar.text, p.scalebar.score, p.scalebar.margin)
+            for i, p in enumerate(rep.panels) if p.scalebar is not None}
+
+
+def qc_limits() -> qc.Limits:
+    ss = st.session_state
+    return qc.Limits(float(ss.get("qc_tol", 3.0)), float(ss.get("qc_bar", 98.0)) / 100, float(ss.get("qc_unit", 10.0)))
+
+
+def source_files(items_: list) -> list[tuple[str, bytes]]:
+    """The loaded files the pictures of a figure come from (name, bytes), for the record."""
+    origins = {it.panel.src.origin for it in items_}
+    return [(f.name, f.getvalue()) for f in files if f.name in origins] or [(f.name, f.getvalue()) for f in files]
+
+
+def with_record(data: bytes, record: bytes, name: str) -> bytes:
+    """A ZIP with the record added."""
+    buf = io.BytesIO(data)
+    with zipfile.ZipFile(buf, "a", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(name, record)
+    return buf.getvalue()
 
 
 def parse_rows(text: str) -> tuple[int, ...] | None:
@@ -1828,6 +1854,7 @@ for i in needs_field(rep):
         fields[i] = val
     c2.caption(ui("{0} × {1} px（回転前の横幅を入力）。空欄のままだと、この画像にはスケールバーを付けません。", p.body_size[0], p.body_size[1]))
 
+AUTO_READ = auto_readings(rep)  # before build_items puts the typed values in
 items = build_items(rep, table, scale_text, fields, by_index(ADJ, PK), CROPSET if align == "crop" else None,
                     by_index(BARCOL, PK), ROTSET, by_index(TRIMS, PK) if align != "crop" else None)
 for w in rep.warnings:
@@ -1841,6 +1868,76 @@ if rep.kind == "aztec":
 if not items:
     st.info(ui("「使う」にチェックした画像がありません。"))
     halt()
+
+# ---- Data Reliability: how far each scale can be trusted, and what was done automatically ----------------
+for _k, _v in (("qc_tol", 3.0), ("qc_bar", 98.0), ("qc_unit", 10.0)):
+    st.session_state.setdefault(_k, _v)
+LIM = qc_limits()
+QC = qc.evaluate(rep, items, AUTO_READ, LIM,
+                 {i: cell_text(table.at[i, "label"]) or picture_name(rep, p) for i, p in enumerate(rep.panels)})
+QC_ALL = qc.overall(QC)
+AUTO_DONE = qc.automatic(rep, items)
+FIG_NOTES = []
+if auto_z and sum(it.panel.kind == "map" for it in items) >= 2:
+    FIG_NOTES.append((i18n.msg("マップを元素番号順に自動で並べ替えました"), i18n.msg("サイドバーの「マップを元素番号順に並べる」がオンのため")))
+if not style.scalebar_um:
+    FIG_NOTES.append((i18n.msg("スケールバーの長さを画像ごとに自動で選びました"), i18n.msg("「長さ (µm)」が 0 のため")))
+QC_TABLE = {**full_width(st.dataframe), **opt(st.dataframe, hide_index=True)}
+QC_ITEMS = {"source": "出どころ", "reading": "文字の読み取り", "bar": "バーの測定", "cross": "照合", "rounding": "丸め誤差（参考）"}
+_bad = [q for q in QC if q.verdict in (qc.WARNING, qc.FAIL)]
+_none = [q for q in QC if q.verdict == qc.NOT_EVALUATED]
+_line = ui("Data Reliability（スケールの信頼性）：{0}", QC_ALL)
+if _bad:
+    (st.error if QC_ALL == qc.FAIL else st.warning)(
+        _line + ui(" ― 確認が必要な画像：") + ui("、").join(f"{q.ref}. {q.name} ({q.verdict})" for q in _bad))
+elif QC_ALL == qc.PASS:
+    st.caption(_line)
+else:
+    st.caption(_line + (ui(" ― 評価できない画像：") + ui("、").join(f"{q.ref}. {q.name}" for q in _none) if _none else ""))
+with st.expander(ui("Data Reliability：判定の内訳・自動で行った処理・判定の基準")):
+    st.caption(ui("スケール（1画素の長さ）を、出どころ・文字の読み取り・バーの測定・照合の面から確かめます。"
+                  "画像の判定は必須の項目のうち最も悪いもので、良い項目で打ち消されません。スケールのない画像は NOT EVALUATED です。"
+                  "PASS はプログラムが正しく動いたことではなく、下の基準を満たしたことを表します。"))
+    summary = []
+    for q in QC:
+        cells = {c.item: c for c in q.checks}
+        row = {ui("順"): q.ref, ui("画像"): q.name, ui("総合"): q.verdict}
+        for k, lab in QC_ITEMS.items():
+            c = cells.get(k)
+            row[ui(lab)] = "—" if c is None else (c.status if k != "rounding" else str(i18n.show(c.value)))
+        summary.append(row)
+    st.dataframe(pd.DataFrame(summary), **QC_TABLE)
+    if toggle(st, ui("全項目の値・基準・理由を表示"), False, key="qc_detail"):
+        detail = [{ui("順"): q.ref, ui("画像"): q.name, ui("項目"): ui(QC_ITEMS[c.item]), ui("判定"): c.status,
+                   ui("値"): str(i18n.show(c.value)), ui("基準"): str(i18n.show(c.criterion)), ui("理由"): str(i18n.show(c.reason))}
+                  for q in QC for c in q.checks]
+        st.dataframe(pd.DataFrame(detail), **QC_TABLE)
+    else:
+        for q in QC:
+            for c in q.checks:
+                if c.required and c.status in (qc.CAUTION, qc.WARNING, qc.FAIL):
+                    st.markdown(f"- **{c.status}** " + ui("{0}. {1} ／ {2}：{3}（{4}）", q.ref, q.name, ui(QC_ITEMS[c.item]),
+                                                                      i18n.show(c.reason), i18n.show(c.value)))
+    if _none:
+        st.markdown(ui("**評価できない画像**：") + ui("、").join(ui("{0}. {1}（{2}）", q.ref, q.name, i18n.show(q.checks[0].reason)) for q in _none))
+    st.markdown(ui("**自動で行った処理**"))
+    if AUTO_DONE or FIG_NOTES:
+        st.dataframe(pd.DataFrame([{ui("順"): str(r) if r is not None else "—", ui("内容"): str(i18n.show(w)), ui("理由"): str(i18n.show(y))}
+                                   for r, w, y in AUTO_DONE + [(None, w, y) for w, y in FIG_NOTES]]), **QC_TABLE)
+    else:
+        st.caption(ui("ありません。"))
+    st.markdown(ui("**判定の基準（暫定値）**"))
+    st.caption(ui("どの値も規格に基づくものではなく、これまでの画像から決めた暫定値です。変えると判定がすぐ変わります。"
+                  "文字の読み取りの基準（確からしさ {0:.2f} 以上・次点との差 {1:.2f} 以上）は表の「✓」と同じで、ここでは変えられません。",
+                  qc.READ_SCORE, qc.READ_MARGIN))
+    k1, k2, k3 = st.columns(3)
+    k1.number_input(ui("照合で許す差 (%)"), 0.1, 50.0, step=0.5, key="qc_tol",
+                    help=ui("同じ視野の画像どうし、機器の記録とバーの間で、これより大きく違えば WARNING（初期値 3%）"))
+    k2.number_input(ui("バーの長さの上限（画像の幅の %）"), 50.0, 100.0, step=1.0, key="qc_bar",
+                    help=ui("測ったバーがこれ以上の長さなら、画像の縁を測った疑いで WARNING（初期値 98%）"))
+    k3.number_input(ui("単位の取り違えとみなす幅 (%)"), 1.0, 30.0, step=1.0, key="qc_unit",
+                    help=ui("比が 10 倍・100 倍…からこの範囲にあれば FAIL（初期値 10%）"))
+    st.caption(ui("処理記録（JSON）は「5. 書き出し」から保存できます。入力ファイルの SHA-256、アプリと部品の版、設定、この判定が入ります。"))
 
 # ---- 4. preview -------------------------------------------------------------
 st.subheader(ui("4. プレビュー"))
@@ -1953,8 +2050,28 @@ def file_name(ext: str) -> str:
     return f"{stem}_panels.zip" if ext == "zip" else f"{stem}_figure.{'tif' if ext == 'tiff' else ext}"
 
 
+def figure_notes() -> list:
+    notes = list(FIG_NOTES)
+    if own_length:
+        notes.append((i18n.msg("指定の長さが入らない画像のスケールバーを短くしました：{0}", i18n.join("、", own_length)),
+                      i18n.msg("バーが視野に入りきらないため")))
+    return notes
+
+
+def make_record() -> bytes:
+    return qc.record_json(rep, items, style, QC, AUTO_DONE, figure_notes(), source_files(items),
+                          {"name": APP_NAME, "version": APP_VERSION}, LIM, name)
+
+
 def make_file(ext: str) -> bytes:
-    return F.panels_zip(items, style, name) if ext == "zip" else F.export(items, style, ext)
+    if ext == "zip":
+        return with_record(F.panels_zip(items, style, name), make_record(), "record.json")
+    return F.export(items, style, ext)
+
+
+if QC_ALL in (qc.WARNING, qc.FAIL):
+    st.warning(ui("スケールの信頼性が {0} の画像があります。「3. スケールの確認」の Data Reliability で確かめてから使ってください。"
+                  "処理記録（JSON）にもこの判定が残ります。", QC_ALL))
 
 
 if DEFERRED_DOWNLOAD:  # one click: the file is built when the button is pressed
@@ -1978,6 +2095,9 @@ else:  # older Streamlit: build the file first, then save it
                            **opt(st.download_button, type="primary"), **FW_DOWNLOAD)
     else:
         st.caption(ui("形式を選んで「ファイルを作る」を押すと、保存ボタンが出ます（設定を変えたら作り直してください）。"))
+st.download_button(ui("処理記録（JSON）"), data=partial(make_record) if DEFERRED_DOWNLOAD else make_record(),
+                   file_name=f"{stem}_record.json", mime="application/json",
+                   help=ui("この図の入力ファイル（名前・SHA-256）、アプリと部品の版、作成日時、配置と調整の設定、各画像のスケールの出どころと信頼性の判定、自動で行った処理を JSON で保存します。図と一緒に保存しておくと、後から元データと条件をたどれます。"))
 st.caption(ui("PDF/SVG：画像は元画素のまま埋め込み、ラベルとスケールバーは文字・図形として後から編集できます。"
            "PNG/TIFF：可逆圧縮。") + ("" if DEFERRED_DOWNLOAD else ui("画像ごと（ZIP）：") + FORMAT_HELP["zip"]))
 
@@ -1989,6 +2109,7 @@ if len(reports) > 1:
         t2 = TABLES[key] if k2 == key else table_for(k2, r2, pk2)
         s2 = {gk: SCALES.get(gk, pretty_len(r2.panels[i[0]].scalebar.text)) for gk, i in scale_groups(r2).items()}
         f2 = {i: SCALES.get(f"fw|{pk2[i]}", "") for i in needs_field(r2)}
+        a2 = auto_readings(r2)
         it2 = build_items(r2, t2, s2, {i: v for i, v in f2.items() if v.strip()}, by_index(ADJ, pk2),
                           {"aspect": CROP_ASPECT.get(k2), "per": by_index(CROPS, pk2)} if align == "crop" else None,
                           by_index(BARCOL, pk2),
@@ -1996,22 +2117,25 @@ if len(reports) > 1:
                           by_index(TRIMS, pk2) if align != "crop" else None)
         if it2:  # free arrangement: each figure's own (rows of the column count where none was written)
             st2 = replace(style, spec=SPEC_OK.get(k2) or default_spec(it2, int(ncols), row_counts)) if free else style
-            batch.append((figure_stem(n2, k2kind), it2, st2))
+            batch.append((figure_stem(n2, k2kind), it2, st2, r2, a2, n2))
 
     def batch_zip() -> bytes:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            for s, it2, st2 in batch:
+            for s, it2, st2, r2, a2, n2 in batch:
                 for e in ("pdf", "png"):
                     z.writestr(f"{s}_figure.{e}", F.export(it2, st2, e))
+                z.writestr(f"{s}_record.json", qc.record_json(r2, it2, st2, qc.evaluate(r2, it2, a2, LIM), qc.automatic(r2, it2),
+                                                              [], source_files(it2), {"name": APP_NAME, "version": APP_VERSION},
+                                                              LIM, n2))
         return buf.getvalue()
 
     blabel = ui("全 {0} 図を同じ設定で一括（PDF＋PNG, ZIP）", len(batch))
     if DEFERRED_DOWNLOAD:
         st.download_button(blabel, data=batch_zip, file_name="figures.zip", mime="application/zip")
     else:
-        bsig = export_signature([it for _, its, _ in batch for it in its], style,
-                                "batch|" + "|".join(s2.spec for _, _, s2 in batch))
+        bsig = export_signature([it for _, its, *_ in batch for it in its], style,
+                                "batch|" + "|".join(b[2].spec for b in batch))
         if st.button(ui("全 {0} 図を同じ設定で一括（PDF＋PNG, ZIP）を作る", len(batch))):
             with st.spinner(ui("書き出しています…")):
                 st.session_state["batch"] = {"sig": bsig, "data": batch_zip()}
@@ -2019,7 +2143,7 @@ if len(reports) > 1:
         if bx and bx["sig"] == bsig:
             st.download_button(ui("保存：figures.zip"), data=bx["data"], file_name="figures.zip", mime="application/zip",
                                **opt(st.download_button, type="primary"))
-    st.caption(ui("まだ開いていない図は、自動読み取りのラベルとスケールで書き出します。"))
+    st.caption(ui("まだ開いていない図は、自動読み取りのラベルとスケールで書き出します。") + ui("ZIP には図ごとの処理記録（JSON）も入ります。"))
 
 with st.expander(ui("仕組みと注意")):
     st.markdown(
